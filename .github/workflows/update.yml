@@ -10,6 +10,11 @@ on:
     - cron: '0 0 */5 * *'
   workflow_dispatch: # This allows manual triggering from the GitHub UI
 
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
 jobs:
   create-pull-request:
     runs-on: ubuntu-latest
@@ -53,11 +58,41 @@ jobs:
           author: GitHub <noreply@github.com>
           delete-branch: true
 
-      - name: enable pr automerge
-        if: steps.git_check.outputs.has_changes == 'true'      
+      - name: Enable PR automerge
+        if: steps.git_check.outputs.has_changes == 'true'
         run: |
           sleep 60
-          gh pr merge --merge --auto ${{env.PULL_REQUEST_NUMBER}}
+          gh pr merge --merge --auto "$PR_NUMBER"
         env:
           GH_TOKEN: ${{ github.token }}
-        continue-on-error: true
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+
+      # Merges done with GITHUB_TOKEN do not trigger other workflows (release.yml),
+      # so wait for the merge here and create the release/tag ourselves.
+      - name: Wait for merge
+        if: steps.git_check.outputs.has_changes == 'true'
+        id: merge
+        run: |
+          for _ in $(seq 1 60); do
+            if [ "$(gh pr view "$PR_NUMBER" --json state --jq .state)" = "MERGED" ]; then
+              echo "sha=$(gh pr view "$PR_NUMBER" --json mergeCommit --jq .mergeCommit.oid)" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "PR #$PR_NUMBER was not merged within 30 minutes; create the release manually."
+          exit 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.cpr.outputs.pull-request-number }}
+
+      - name: Create tag and release
+        if: steps.merge.outputs.sha
+        run: |
+          TAG="v${{ steps.get_version.outputs.version }}"
+          gh release create "$TAG" --target "${{ steps.merge.outputs.sha }}" \
+            --title "Release $TAG" --generate-notes
+          # A release created with GITHUB_TOKEN does not trigger publish.yml
+          gh workflow run publish.yml --ref "$TAG"
+        env:
+          GH_TOKEN: ${{ github.token }}
